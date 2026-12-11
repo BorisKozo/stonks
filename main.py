@@ -13,6 +13,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 SYMBOLS_DIR = os.path.join(SCRIPT_DIR, 'symbols')
 DIST_DIR = os.path.join(SCRIPT_DIR, 'dist')
+FALLBACK_USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                       '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
 
 
 def get_latest_user_agent(operating_system='windows', browser='chrome'):
@@ -30,6 +32,14 @@ def get_latest_user_agent(operating_system='windows', browser='chrome'):
 
 def main():
     failed = []
+    # Fetch once per run rather than once per symbol; fall back to a fixed Chrome
+    # string so a missing list never sends the default python-requests agent.
+    try:
+        user_agent_header = get_latest_user_agent(operating_system='windows', browser='chrome')
+    except Exception:
+        logging.exception('could not fetch the latest user agent list')
+        user_agent_header = None
+    user_agent_header = user_agent_header or FALLBACK_USER_AGENT
     logging.info(f"reading symbols *.json files in {SYMBOLS_DIR} ...")
     for symbol_track_file_path in glob.glob(os.path.join(SYMBOLS_DIR, '*.json'), recursive=True):
         logging.info(f"processing {symbol_track_file_path} ...")
@@ -44,7 +54,6 @@ def main():
             symbol_id = symbol_track_info['id']
             symbol = symbol_track_info['symbol']
             currency = symbol_track_info['currency']
-            user_agent_header = get_latest_user_agent(operating_system='windows', browser='chrome')
 
             if symbol_track_info['source'] == 'justetf':
                 url = f'https://www.justetf.com/api/etfs/{symbol}/quote?locale=en&currency={currency}&isin={symbol}'
@@ -71,24 +80,28 @@ def main():
                     url = f'https://maya.tase.co.il/api/v1/funds/mutual/{symbol}'
                     referer = 'https://maya.tase.co.il/'
 
+                # Parse inside the retry loop: TASE sometimes answers 200 with a body that has
+                # no price (e.g. an error or maintenance page), which used to fail at once.
                 for attempt in range(1, 6):
+                    r = None
                     try:
                         r = requests.get(url, headers={'User-Agent': user_agent_header, 'Referer': referer}, timeout=30)
                         r.raise_for_status()
                         response = r.json()
+                        if symbol_track_info['type'] == 'etf':
+                            symbol_price = response['LastRate'] / 100  # ILA -> ILS
+                            symbol_price_date = datetime.datetime.strptime(response['TradeDate'], "%d/%m/%Y").strftime('%Y-%m-%d')
+                        else:
+                            symbol_price = response['purchasePrice'] / 100  # ILA -> ILS
+                            symbol_price_date = response['ratesAsOf']
                         break
-                    except Exception:
+                    except Exception as e:
+                        body = r.text[:300].replace('\n', ' ') if r is not None else ''
+                        status = r.status_code if r is not None else 'no response'
+                        logging.warning(f'attempt {attempt} for {symbol} failed: {e!r} (HTTP {status}) body: {body}')
                         if attempt == 5:
                             raise
-                        logging.warning(f'attempt {attempt} for {symbol} failed, retrying ...')
                         time.sleep(10 * attempt)
-
-                if symbol_track_info['type'] == 'etf':
-                    symbol_price = response['LastRate'] / 100  # ILA -> ILS
-                    symbol_price_date = datetime.datetime.strptime(response['TradeDate'], "%d/%m/%Y").strftime('%Y-%m-%d')
-                else:
-                    symbol_price = response['purchasePrice'] / 100  # ILA -> ILS
-                    symbol_price_date = response['ratesAsOf']
 
             if not symbol_price:
                 raise Exception(f'Failed to get price for {symbol}')
